@@ -9,8 +9,17 @@ add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 
 include_directories(${CMAKE_SOURCE_DIR}/include)
 
-file(GLOB_RECURSE SRC_FILES "${CMAKE_SOURCE_DIR}/src/*.cpp")
+# Source files for the server
+set(SRC_FILES
+    src/KVStore.cpp
+    src/TcpServer.cpp
+    src/ThreadPool.cpp
+    src/ClientHandler.cpp
+    src/UserManager.cpp
+    src/main.cpp
+)
 
+# Main server executable
 add_executable(secure_server ${SRC_FILES})
 
 find_package(Threads REQUIRED)

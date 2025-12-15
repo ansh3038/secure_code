@@ -29,6 +29,19 @@ ThreadPool::~ThreadPool() {
     }
 }
 
+void ThreadPool::shutdown(){
+    {
+        std::unique_lock<std::mutex> l(mtx_);
+        stopping_ = true;
+    }
+    cv_.notify_all();
+}
+
+void ThreadPool::join(){
+    for (auto &t : workers_) if (t.joinable()) t.join();
+}
+
+
 // Add a new task to the queue.
 void ThreadPool::submit(std::function<void()> task) {
     {

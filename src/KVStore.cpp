@@ -136,6 +136,12 @@ bool KVStore::del(const std::string& key) {
     }
 }
 
+size_t KVStore::size() const{
+    std::shared_lock<std::shared_mutex> l(mtx_);
+    return map_.size();
+}
+
+
 //
 // WAL replay (text-based)
 // - Reads all lines, drops last line if file does not end with '\n' (partial write)

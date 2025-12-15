@@ -1,5 +1,6 @@
 #include "TcpServer.hpp"
 #include "ClientHandler.hpp"
+#include "UserManager.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -10,11 +11,13 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-TcpServer::TcpServer(std::uint16_t port, std::size_t num_threads)
+TcpServer::TcpServer(std::uint16_t port, std::size_t num_threads,
+                     const std::string& wal_file, const std::string& users_file)
     : listen_fd_(-1),
       port_(port),
       pool_(num_threads),
-      store_(std::make_shared<KVStore>()) {
+      store_(std::make_shared<KVStore>(wal_file)),
+      user_manager_(std::make_shared<UserManager>(users_file)) {
     setup_listening_socket();
 }
 
@@ -78,37 +81,55 @@ void TcpServer::setup_listening_socket() {
 }
 
 void TcpServer::run() {
-    accept_loop();
-}
 
-void TcpServer::accept_loop() {
-    for (;;) {
-        sockaddr_in client_addr{};
+    struct sockaddr_in client_addr;
+    while (!stopping_.load(std::memory_order_relaxed)) {
         socklen_t client_len = sizeof(client_addr);
 
-        int client_fd = ::accept(listen_fd_,
-                                 reinterpret_cast<sockaddr*>(&client_addr),
-                                 &client_len);
+        int client_fd = ::accept(listen_fd_, reinterpret_cast<struct sockaddr*>(&client_addr), &client_len);
         if (client_fd < 0) {
-            if (errno == EINTR) {
-                continue;
+            if (stopping_.load(std::memory_order_relaxed)) {
+                break;
             }
-
-            std::fprintf(stderr, "TcpServer: accept() failed: %s\n", std::strerror(errno));
+            if (errno == EINTR) {
+                continue; // interrupted by signal, re-loop
+            }
+            if (errno == EBADF || errno == EINVAL) {
+                break;
+            }
+            std::fprintf(stderr, "TcpServer: accept error: %s\n", std::strerror(errno));
             continue;
         }
 
-        auto store_copy = store_;
-
-        char ip_str[INET_ADDRSTRLEN] = {0};
-        if (::inet_ntop(AF_INET, &client_addr.sin_addr, ip_str, sizeof(ip_str)) == nullptr) {
-            std::snprintf(ip_str, sizeof(ip_str), "unknown");
+        if (stopping_.load(std::memory_order_relaxed)) {
+            ::shutdown(client_fd, SHUT_RDWR);
+            ::close(client_fd);
+            break;
         }
-        unsigned client_port = static_cast<unsigned>(ntohs(client_addr.sin_port));
-        std::fprintf(stdout, "TcpServer: accepted fd=%d from %s:%u\n", client_fd, ip_str, client_port);
-
-        pool_.submit([client_fd, store_copy]() {
-            handle_client(client_fd, store_copy);
+        auto store_copy = store_;
+        auto user_manager_copy = user_manager_;
+        auto client_handler = std::make_shared<ClientHandler>(client_fd, store_copy, user_manager_copy);
+        pool_.submit([client_handler]() {
+            client_handler->handle();
         });
     }
+    try {
+        pool_.shutdown(); // implement in ThreadPool
+        pool_.join();
+    } 
+    catch (...) {
+    }
 }
+
+void TcpServer::stop(){
+    bool expected = false;
+    if (!stopping_.compare_exchange_strong(expected, true)){
+        return;
+    }
+    if (listen_fd_ >= 0){
+        ::shutdown(listen_fd_, SHUT_RDWR);
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+}
+

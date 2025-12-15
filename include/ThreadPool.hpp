@@ -21,7 +21,8 @@ public:
     // Submit a task to be executed by the pool.
     // This function is thread-safe.
     void submit(std::function<void()> task);
-
+    void shutdown();
+    void join();
     // Non-copyable, non-movable for now (keep it simple).
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;

@@ -1,1 +1,38 @@
-./build/
+# Build directories
+build/
+cmake-build-*/
+
+# Compiled binaries
+secure_server
+user_manager
+*.exe
+
+# Runtime data files (keep sample configs)
+data.wal
+*.wal
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+
+# Backup files
+*.bak
+*.orig
+
+# Patch files
+*.patch
+
+# Shell scripts (build helpers)
+build.sh
+make.sh

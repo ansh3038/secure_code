@@ -16,11 +16,21 @@ static constexpr std::size_t MAX_LINE_LEN = 8192;
 static constexpr std::size_t MAX_KEY_LEN = 256;
 static constexpr std::size_t MAX_VALUE_LEN = 4096;
 
+ClientHandler::ClientHandler(int client_fd, std::shared_ptr<KVStore> store, std::shared_ptr<UserManager> user_manager)
+    : client_fd_(client_fd), store_(store), user_manager_(user_manager), authenticated_(false), is_admin_(false) {
+}
+
+ClientHandler::~ClientHandler() {
+    if (client_fd_ >= 0) {
+        ::close(client_fd_);
+    }
+}
+
 // Helper: send all bytes in 'data'. Returns true on success, false on fatal send error.
-static bool send_all(int fd, const char* data, std::size_t len) {
+bool ClientHandler::send_all(const char* data, std::size_t len) {
     std::size_t total = 0;
     while (total < len) {
-        ssize_t n = ::send(fd, data + total, len - total, 0);
+        ssize_t n = ::send(client_fd_, data + total, len - total, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -34,29 +44,12 @@ static bool send_all(int fd, const char* data, std::size_t len) {
     return true;
 }
 
-static bool send_string(int fd, const std::string& s) {
-    return send_all(fd, s.data(), s.size());
+bool ClientHandler::send_string(const std::string& s) {
+    return send_all(s.data(), s.size());
 }
 
-// RAII for client fd: ensures fd is closed on scope exit (unless set to -1).
-struct FdCloser {
-    int fd;
-    explicit FdCloser(int fd_) : fd(fd_) {}
-    ~FdCloser() {
-        if (fd >= 0) {
-            ::close(fd);
-        }
-    }
-    // release ownership (so caller can manage closing manually)
-    int release() {
-        int tmp = fd;
-        fd = -1;
-        return tmp;
-    }
-};
-
 // Trim trailing '\r' and '\n' from a line (in place).
-static void trim_crlf(std::string& s) {
+void ClientHandler::trim_crlf(std::string& s) {
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
         s.pop_back();
     }
@@ -64,7 +57,7 @@ static void trim_crlf(std::string& s) {
 
 // Very small helper to split the first token and the rest.
 // If no separator found, token == whole string, rest == empty.
-static void split_once(const std::string& s, char sep,
+void ClientHandler::split_once(const std::string& s, char sep,
                        std::string& token, std::string& rest) {
     std::size_t p = s.find(sep);
     if (p == std::string::npos) {
@@ -77,7 +70,7 @@ static void split_once(const std::string& s, char sep,
 }
 
 // Validate a key: non-empty, no whitespace, not too long.
-static bool valid_key(const std::string& key) {
+bool ClientHandler::valid_key(const std::string& key) {
     if (key.empty() || key.size() > MAX_KEY_LEN) return false;
     for (char c : key) {
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return false;
@@ -85,8 +78,7 @@ static bool valid_key(const std::string& key) {
     return true;
 }
 
-void handle_client(int client_fd, std::shared_ptr<KVStore> store) {
-    FdCloser closer(client_fd); // ensures close on exit
+void ClientHandler::handle() {
 
     // Read buffer holds bytes received but not yet processed into lines.
     std::string read_buf;
@@ -95,7 +87,7 @@ void handle_client(int client_fd, std::shared_ptr<KVStore> store) {
     char tmp[4096];
 
     for (;;) {
-        ssize_t n = ::recv(client_fd, tmp, sizeof(tmp), 0);
+        ssize_t n = ::recv(client_fd_, tmp, sizeof(tmp), 0);
         if (n == 0) {
             // Peer closed connection gracefully.
             return;
@@ -112,7 +104,7 @@ void handle_client(int client_fd, std::shared_ptr<KVStore> store) {
         // Defensive check: if the buffer grows beyond some sane upper bound, deny.
         if (read_buf.size() > MAX_LINE_LEN) {
             std::fprintf(stderr, "handle_client: client sent too long line (> %zu), closing\n", MAX_LINE_LEN);
-            send_string(client_fd, "ERR line too long\n");
+            send_string("ERR line too long\n");
             return;
         }
 
@@ -142,34 +134,40 @@ void handle_client(int client_fd, std::shared_ptr<KVStore> store) {
             std::string cmd;
             std::string args;
             split_once(line, ' ', cmd, args);
-
-            if (cmd == "QUIT") {
+            
+            if (cmd != "AUTH" && cmd != "QUIT" && !authenticated_){
+                send_string("Not Authenticated. \n");
+                continue;
+            }
+            else if (cmd == "QUIT") {
                 // polite goodbye
-                send_string(client_fd, "BYE\n");
+                send_string("BYE\n");
                 return;
-            } else if (cmd == "GET") {
+            }
+            else if (cmd == "GET") {
                 // args should be the key (no additional tokens)
                 std::string key = args;
                 // strip leading spaces
                 while (!key.empty() && key.front() == ' ') key.erase(0,1);
                 if (!valid_key(key)) {
-                    send_string(client_fd, "ERR invalid key\n");
+                    send_string("ERR invalid key\n");
                     continue;
                 }
 
                 std::string value;
-                if (store->get(key, value)) {
+                if (store_->get(key, value)) {
                     if (value.size() > MAX_VALUE_LEN) {
-                        send_string(client_fd, "ERR value too large\n");
+                        send_string("ERR value too large\n");
                         continue;
                     }
-                    if (!send_all(client_fd, "VALUE ", 6)) return;
-                    if (!send_all(client_fd, value.data(), value.size())) return;
-                    if (!send_all(client_fd, "\n", 1)) return;
+                    if (!send_all("VALUE ", 6)) return;
+                    if (!send_all(value.data(), value.size())) return;
+                    if (!send_all("\n", 1)) return;
                 } else {
-                    send_string(client_fd, "NOT_FOUND\n");
+                    send_string("NOT_FOUND\n");
                 }
-            } else if (cmd == "SET") {
+            }
+            else if (cmd == "SET") {
                 // args: "<key> <value...>"
                 std::string key;
                 std::string value_part;
@@ -180,19 +178,193 @@ void handle_client(int client_fd, std::shared_ptr<KVStore> store) {
                 while (!value_part.empty() && value_part.front() == ' ') value_part.erase(0,1);
 
                 if (!valid_key(key)) {
-                    send_string(client_fd, "ERR invalid key\n");
+                    send_string("ERR invalid key\n");
                     continue;
                 }
                 if (value_part.size() > MAX_VALUE_LEN) {
-                    send_string(client_fd, "ERR value too large\n");
+                    send_string("ERR value too large\n");
                     continue;
                 }
 
-                store->set(key, value_part);
-                send_string(client_fd, "OK\n");
-            } else {
-                send_string(client_fd, "ERR unknown command\n");
+                store_->set(key, value_part);
+                send_string("OK\n");
+            }
+            else if (cmd == "DEL"){
+                std::string key = args;
+                // strip leading spaces
+                while (!key.empty() && key.front() == ' ') key.erase(0,1);
+                if (!valid_key(key)) {
+                    send_string("ERR invalid key\n");
+                    continue;
+                }
+                if(store_->del(key)){
+                    send_string("OK\n");
+
+                }
+                else{
+                    send_string("NOT_FOUND\n");
+                }
+            }
+            else if (cmd == "AUTH"){
+                handle_auth_command(args);
+            }
+            else if (cmd == "USERADD"){
+                handle_useradd_command(args);
+            }
+            else if (cmd == "USERDEL"){
+                handle_userdel_command(args);
+            }
+            else if (cmd == "USERPASSWD"){
+                handle_userpasswd_command(args);
+            }
+            else if (cmd == "USERLIST"){
+                handle_userlist_command(args);
+            }
+            else {
+                send_string("ERR unknown command\n");
             }
         } // end processing lines within read_buf
     } // end recv loop
 }
+
+void ClientHandler::handle_auth_command(const std::string& args){
+    std::string username;
+    std::string password;
+    split_once(args, ' ', username, password);
+
+    while(!username.empty() && username.front() == ' ') username.erase(0, 1);
+    while(!password.empty() && password.front() == ' ') password.erase(0, 1);
+
+    if (username.empty() || password.empty()){
+        send_string("ERR: Invalid format used. Use AUTH <username> <password>\n");
+        return;
+    }
+
+    if (user_manager_->validateCredentials(username, password)) {
+        authenticated_ = true;
+        username_ = username;
+        is_admin_ = (username == "admin");  // Only 'admin' user has admin privileges
+        send_string("OK authenticated\n");
+    } else {
+        authenticated_ = false;
+        username_.clear();
+        is_admin_ = false;
+        send_string("ERR invalid credentials\n");
+    }
+}
+
+bool ClientHandler::require_admin_auth(const std::string& command_name) {
+    if (!authenticated_) {
+        send_string("ERR not authenticated\n");
+        return false;
+    }
+    if (!is_admin_) {
+        send_string("ERR admin privileges required for " + command_name + "\n");
+        return false;
+    }
+    return true;
+}
+
+void ClientHandler::handle_useradd_command(const std::string& args) {
+    if (!require_admin_auth("USERADD")) return;
+
+    std::string username;
+    std::string password;
+    split_once(args, ' ', username, password);
+
+    // Trim whitespace
+    while (!username.empty() && username.front() == ' ') username.erase(0, 1);
+    while (!password.empty() && password.front() == ' ') password.erase(0, 1);
+
+    if (username.empty() || password.empty()) {
+        send_string("ERR invalid format. Use: USERADD <username> <password>\n");
+        return;
+    }
+
+    if (user_manager_->addUser(username, password)) {
+        if (user_manager_->saveUsers()) {
+            send_string("OK user '" + username + "' added successfully\n");
+        } else {
+            send_string("ERR failed to save user database\n");
+        }
+    } else {
+        send_string("ERR failed to add user '" + username + "'\n");
+    }
+}
+
+void ClientHandler::handle_userdel_command(const std::string& args) {
+    if (!require_admin_auth("USERDEL")) return;
+
+    std::string username = args;
+    while (!username.empty() && username.front() == ' ') username.erase(0, 1);
+
+    if (username.empty()) {
+        send_string("ERR invalid format. Use: USERDEL <username>\n");
+        return;
+    }
+
+    if (username == "admin") {
+        send_string("ERR cannot delete admin user\n");
+        return;
+    }
+
+    if (user_manager_->removeUser(username)) {
+        if (user_manager_->saveUsers()) {
+            send_string("OK user '" + username + "' removed successfully\n");
+        } else {
+            send_string("ERR failed to save user database\n");
+        }
+    } else {
+        send_string("ERR user '" + username + "' not found\n");
+    }
+}
+
+void ClientHandler::handle_userpasswd_command(const std::string& args) {
+    if (!require_admin_auth("USERPASSWD")) return;
+
+    std::string username;
+    std::string new_password;
+    split_once(args, ' ', username, new_password);
+
+    // Trim whitespace
+    while (!username.empty() && username.front() == ' ') username.erase(0, 1);
+    while (!new_password.empty() && new_password.front() == ' ') new_password.erase(0, 1);
+
+    if (username.empty() || new_password.empty()) {
+        send_string("ERR invalid format. Use: USERPASSWD <username> <new_password>\n");
+        return;
+    }
+
+    if (user_manager_->changePassword(username, new_password)) {
+        if (user_manager_->saveUsers()) {
+            send_string("OK password changed for user '" + username + "'\n");
+        } else {
+            send_string("ERR failed to save user database\n");
+        }
+    } else {
+        send_string("ERR user '" + username + "' not found\n");
+    }
+}
+
+void ClientHandler::handle_userlist_command(const std::string& args) {
+    (void)args; // Unused parameter
+    if (!require_admin_auth("USERLIST")) return;
+
+    // For client response, we need to format the user list differently
+    // than the console output from listUsers()
+    auto users = user_manager_->getUserList();
+
+    if (users.empty()) {
+        send_string("OK no users found\n");
+        return;
+    }
+
+    std::string response = "OK users:\n";
+    for (const auto& username : users) {
+        response += "  " + username + "\n";
+    }
+    response += "Total: " + std::to_string(users.size()) + " users\n";
+
+    send_string(response);
+}
+
